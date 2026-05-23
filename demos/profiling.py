@@ -141,6 +141,65 @@ def get_gpu_info():
     print(f"  Compute capability: {props.major}.{props.minor}")
 
 
+def export_memory_timelines(fns_and_labels, *shared_args, trace_dir="traces", **shared_kwargs):
+    """Export memory snapshots and timelines for each function.
+
+    Generates two artifacts per function:
+    - .pickle snapshot: drag into https://pytorch.org/memory_viz for interactive explorer
+    - .html timeline: self-contained memory-over-time chart (requires matplotlib)
+
+    See: https://pytorch.org/blog/understanding-gpu-memory-1/
+    """
+    import warnings
+    import pickle
+
+    os.makedirs(trace_dir, exist_ok=True)
+
+    paths = []
+    for fn, label in fns_and_labels:
+        for _ in range(5):
+            fn(*shared_args, **shared_kwargs)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+        torch.cuda.memory._record_memory_history(max_entries=100000)
+
+        with profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            profile_memory=True,
+            record_shapes=True,
+            with_stack=True,
+        ) as prof:
+            fn(*shared_args, **shared_kwargs)
+            torch.cuda.synchronize()
+
+        slug = label.lower().replace(" ", "_").replace("(", "").replace(")", "")
+
+        # Snapshot for pytorch.org/memory_viz
+        snapshot_path = os.path.join(trace_dir, f"memory_{slug}.pickle")
+        snapshot = torch.cuda.memory._snapshot()
+        with open(snapshot_path, "wb") as f:
+            pickle.dump(snapshot, f)
+
+        # HTML timeline
+        html_path = os.path.join(trace_dir, f"memory_{slug}.html")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            try:
+                prof.export_memory_timeline(html_path, device="cuda:0")
+            except Exception:
+                html_path = "(matplotlib not available)"
+
+        torch.cuda.memory._record_memory_history(enabled=None)
+
+        paths.append((label, html_path))
+        print(f"  {label:40s} → {html_path}")
+        print(f"  {'':40s}   {snapshot_path} (drag into pytorch.org/memory_viz)")
+
+    return paths
+
+
 def export_chrome_traces(fns_and_labels, *shared_args, trace_dir="traces", **shared_kwargs):
     """Profile each function and export Chrome trace JSON files.
 

@@ -19,27 +19,27 @@
   D (GEMM+residual)   : abs_err=5.00e-01, rel_err=3.23e-03 [PASS]
   O (weight-scaled)   : abs_err=1.00e+00, rel_err=5.43e-03 [PASS]
   Timing:
-  Separate ops (PyTorch)                  :    0.551 ms
-  Fused Triton epilogue                   :    0.107 ms  (5.17x)
-  Memory traffic: 17 MB → 10 MB (37% saved)
+  Separate ops (PyTorch)                  :    0.552 ms
+  Fused Triton epilogue                   :    0.106 ms  (5.19x)
+  Memory traffic: 19 MB → 10 MB (44% saved)
 
 --- M=2048, N=2048, K=2048 ---
   Accuracy:
   D (GEMM+residual)   : abs_err=1.00e+00, rel_err=3.95e-03 [PASS]
   O (weight-scaled)   : abs_err=2.00e+00, rel_err=7.35e-03 [PASS]
   Timing:
-  Separate ops (PyTorch)                  :    2.933 ms
-  Fused Triton epilogue                   :    0.704 ms  (4.17x)
-  Memory traffic: 67 MB → 42 MB (37% saved)
+  Separate ops (PyTorch)                  :    2.965 ms
+  Fused Triton epilogue                   :    0.706 ms  (4.20x)
+  Memory traffic: 76 MB → 42 MB (44% saved)
 
 --- M=4096, N=4096, K=4096 ---
   Accuracy:
   D (GEMM+residual)   : abs_err=1.00e+00, rel_err=2.82e-03 [PASS]
   O (weight-scaled)   : abs_err=2.00e+00, rel_err=5.24e-03 [PASS]
   Timing:
-  Separate ops (PyTorch)                  :   19.728 ms
-  Fused Triton epilogue                   :    5.368 ms  (3.68x)
-  Memory traffic: 268 MB → 168 MB (37% saved)
+  Separate ops (PyTorch)                  :   19.782 ms
+  Fused Triton epilogue                   :    5.402 ms  (3.66x)
+  Memory traffic: 302 MB → 168 MB (44% saved)
 
 ======================================================================
   Part B: Full GEMM-Residual-RMSNorm-GEMM (4-way comparison)
@@ -54,30 +54,30 @@
   h (residual stream) : abs_err=1.00e+00, rel_err=6.06e-03 [PASS]
   y (final output)    : abs_err=1.00e+00, rel_err=6.29e-03 [PASS]
   Timing:
-  1. Separate PyTorch ops                 :    0.393 ms
-  2. torch.compile                        :    0.248 ms  (1.58x)
-  3. CODA (fused Triton)                  :    0.195 ms  (2.01x)
-  4. Hybrid (cuBLAS + Triton epilogue)    :    0.253 ms  (1.55x)
+  1. Separate PyTorch ops                 :    0.387 ms
+  2. torch.compile                        :    0.244 ms  (1.59x)
+  3. CODA (fused Triton)                  :    0.195 ms  (1.98x)
+  4. Hybrid (cuBLAS + Triton epilogue)    :    0.253 ms  (1.53x)
 
 --- M=2048, N=2048, K=2048 ---
   Accuracy (CODA vs separate ops):
   h (residual stream) : abs_err=1.00e+00, rel_err=4.41e-03 [PASS]
   y (final output)    : abs_err=1.00e+00, rel_err=4.27e-03 [PASS]
   Timing:
-  1. Separate PyTorch ops                 :    1.996 ms
-  2. torch.compile                        :    1.449 ms  (1.38x)
-  3. CODA (fused Triton)                  :    1.373 ms  (1.45x)
-  4. Hybrid (cuBLAS + Triton epilogue)    :    1.501 ms  (1.33x)
+  1. Separate PyTorch ops                 :    1.968 ms
+  2. torch.compile                        :    1.445 ms  (1.36x)
+  3. CODA (fused Triton)                  :    1.371 ms  (1.44x)
+  4. Hybrid (cuBLAS + Triton epilogue)    :    1.497 ms  (1.31x)
 
 --- M=4096, N=4096, K=4096 ---
   Accuracy (CODA vs separate ops):
   h (residual stream) : abs_err=2.00e+00, rel_err=5.92e-03 [PASS]
   y (final output)    : abs_err=2.00e+00, rel_err=5.78e-03 [PASS]
   Timing:
-  1. Separate PyTorch ops                 :   12.766 ms
-  2. torch.compile                        :   10.666 ms  (1.20x)
-  3. CODA (fused Triton)                  :   10.798 ms  (1.18x)
-  4. Hybrid (cuBLAS + Triton epilogue)    :   10.853 ms  (1.18x)
+  1. Separate PyTorch ops                 :   12.631 ms
+  2. torch.compile                        :   10.629 ms  (1.19x)
+  3. CODA (fused Triton)                  :   10.794 ms  (1.17x)
+  4. Hybrid (cuBLAS + Triton epilogue)    :   10.819 ms  (1.17x)
 
 ======================================================================
   Summary: Speedup over Separate PyTorch Ops
@@ -85,9 +85,9 @@
                  Shape    Separate    Compiled        CODA      Hybrid    Compiled        CODA      Hybrid
                               (ms)        (ms)        (ms)        (ms)     speedup     speedup     speedup
   --------------------  ----------  ----------  ----------  ----------  ----------  ----------  ----------
-        1024x1024x1024       0.393       0.248       0.195       0.253       1.58x       2.01x       1.55x
-        2048x2048x2048       1.996       1.449       1.373       1.501       1.38x       1.45x       1.33x
-        4096x4096x4096      12.766      10.666      10.798      10.853       1.20x       1.18x       1.18x
+        1024x1024x1024       0.387       0.244       0.195       0.253       1.59x       1.98x       1.53x
+        2048x2048x2048       1.968       1.445       1.371       1.497       1.36x       1.44x       1.31x
+        4096x4096x4096      12.631      10.629      10.794      10.819       1.19x       1.17x       1.17x
 
   Note on Hybrid (option 4): it is typically slower than torch.compile because
   the epilogue kernels must re-read the GEMM output from HBM. They cannot access
@@ -108,25 +108,22 @@
   Part D: Why Fusion Helps — Memory Traffic Analysis
 ======================================================================
 
-  The standard path materializes intermediate tensors to HBM between ops.
-  Each arrow (→) is a full read or write of the (M, N) activation tensor.
+  Theoretical HBM bytes for the GEMM1 epilogue ops (GEMM2 is the same
+  in all paths, so it is excluded). Validate with: ncu --metrics
+  dram__bytes_read.sum,dram__bytes_write.sum python demo1_gemm_residual_rms.py
 
-  UNFUSED (10+ kernels):                 CODA (2 fused GEMMs + 1 tiny reduce):
-  ──────────────────────                  ────────────────────────────────────
-  GEMM:  read A,B → write h               GEMM1+epilogue:
-  Add:   read h,C → write h                 read A,B,C,W → write D,S,O
-  RMS:   read h   → write rstd              (epilogue ops run on the GEMM's
-  Scale: read h,W → write h_norm             FP32 accumulator in registers —
-  GEMM:  read h_norm,B1 → write y            h is never re-read from HBM)
-  + type casts, copies                     Tiny reduce: read S → write R
-                                           GEMM2+epilogue:
-  h read/written: ~4×                        read O,B1,R → write Y
-  Total kernel launches: 10+                 (R applied in registers)
-  (profiler shows extra dtype-cast          Total kernel launches: 3
-   and copy kernels from PyTorch)
+  UNFUSED (10+ kernels):          COMPILED (4 kernels):           CODA (3 kernels):
+  ──────────────────────          ─────────────────────           ──────────────────
+  GEMM:  read A,B → write h      GEMM: read A,B → write h       GEMM1+epilogue:
+  Add:   read h,C → write h      Fused: read h,C,W              read A,B,C,W
+  RMS:   read h   → write rstd          → write h_norm          → write D,S,O
+  Scale: read h,W → write h_norm (resid+RMS in one kernel,      (epilogue runs on FP32
+  + type casts, copies            but h still re-read from        accumulator in regs —
+                                  HBM after cuBLAS writes it)     h never hits HBM)
+  h read from HBM: 3×            h read from HBM: 1×            h read from HBM: 0×
 
-  M=N=K=2048: unfused 67 MB vs fused 42 MB (37% less traffic)
-  M=N=K=4096: unfused 268 MB vs fused 168 MB (37% less traffic)
+  M=N=K=2048: unfused 76 MB, compiled 50 MB (33% less), CODA 42 MB (44% less)
+  M=N=K=4096: unfused 302 MB, compiled 201 MB (33% less), CODA 168 MB (44% less)
 
 ======================================================================
   Part E: CUDA Kernel Profiling (actual kernel launches & GPU time)
@@ -145,14 +142,14 @@
 
   [1. Separate PyTorch ops]
   Total CUDA kernels launched: 12
-  Total GPU time: 1946 us (1.946 ms)
+  Total GPU time: 1942 us (1.942 ms)
   Kernel                                                        Calls   GPU time  % total
   ------------------------------------------------------------ ------ ---------- --------
-  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1343 us    69.0%
+  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1339 us    69.0%
   void at::native::elementwise_kernel<128, 2, at::native::gp        2      204 us    10.5%
   void at::native::vectorized_elementwise_kernel<4, at::nati        1      102 us     5.3%
   void at::native::unrolled_elementwise_kernel<at::native::d        2       86 us     4.4%
-  void at::native::vectorized_elementwise_kernel<4, at::nati        1       77 us     3.9%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1       77 us     4.0%
   void at::native::vectorized_elementwise_kernel<4, at::nati        1       74 us     3.8%
   void at::native::reduce_kernel<512, 1, at::native::ReduceO        1       56 us     2.9%
   void at::native::vectorized_elementwise_kernel<4, at::nati        1        2 us     0.1%
@@ -160,29 +157,29 @@
 
   [2. torch.compile]
   Total CUDA kernels launched: 4
-  Total GPU time: 1444 us (1.444 ms)
+  Total GPU time: 1440 us (1.440 ms)
   Kernel                                                        Calls   GPU time  % total
   ------------------------------------------------------------ ------ ---------- --------
-  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1344 us    93.1%
+  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1341 us    93.1%
   triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_unsqueeze        1       50 us     3.5%
   Memcpy DtoD (Device -> Device)                                    1       49 us     3.4%
 
   [3. CODA (fused Triton)]
   Total CUDA kernels launched: 3
-  Total GPU time: 1372 us (1.372 ms)
+  Total GPU time: 1368 us (1.368 ms)
   Kernel                                                        Calls   GPU time  % total
   ------------------------------------------------------------ ------ ---------- --------
-  fused_gemm_residual_partial_rms_kernel                            1      704 us    51.3%
-  fused_gemm_rms_scale_kernel                                       1      662 us    48.3%
+  fused_gemm_residual_partial_rms_kernel                            1      702 us    51.3%
+  fused_gemm_rms_scale_kernel                                       1      661 us    48.3%
   reduce_partials_kernel                                            1        6 us     0.4%
 
   [4. Hybrid (cuBLAS + Triton epilogue)]
   Total CUDA kernels launched: 5
-  Total GPU time: 1498 us (1.498 ms)
+  Total GPU time: 1495 us (1.495 ms)
   Kernel                                                        Calls   GPU time  % total
   ------------------------------------------------------------ ------ ---------- --------
-  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1343 us    89.6%
-  epilogue_residual_partial_rms_kernel                              1      101 us     6.7%
+  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1339 us    89.6%
+  epilogue_residual_partial_rms_kernel                              1      101 us     6.8%
   epilogue_rms_scale_kernel                                         1       49 us     3.3%
   reduce_partials_kernel                                            1        6 us     0.4%
 
@@ -191,10 +188,10 @@
   ======================================================================
   Method                                    Kernels   GPU time  Speedup
   ---------------------------------------- -------- ---------- --------
-  1. Separate PyTorch ops                        12     1946 us    1.00x
-  2. torch.compile                                4     1444 us    1.35x
-  3. CODA (fused Triton)                          3     1372 us    1.42x
-  4. Hybrid (cuBLAS + Triton epilogue)            5     1498 us    1.30x
+  1. Separate PyTorch ops                        12     1942 us    1.00x
+  2. torch.compile                                4     1440 us    1.35x
+  3. CODA (fused Triton)                          3     1368 us    1.42x
+  4. Hybrid (cuBLAS + Triton epilogue)            5     1495 us    1.30x
 
 ======================================================================
   Chrome Traces (open in chrome://tracing or ui.perfetto.dev)
@@ -205,6 +202,19 @@
   4. Hybrid (cuBLAS + Triton epilogue)     → traces/4._hybrid_cublas_+_triton_epilogue.json
 
   Open in browser: chrome://tracing  or  https://ui.perfetto.dev
+
+======================================================================
+  Memory Timelines (interactive GPU memory-over-time charts)
+======================================================================
+  Shows per-tensor allocations over time for each approach.
+  1. Separate PyTorch ops                  → traces/memory_1._separate_pytorch_ops.html
+                                             traces/memory_1._separate_pytorch_ops.pickle (drag into pytorch.org/memory_viz)
+  2. torch.compile                         → traces/memory_2._torch.compile.html
+                                             traces/memory_2._torch.compile.pickle (drag into pytorch.org/memory_viz)
+  3. CODA (fused Triton)                   → traces/memory_3._coda_fused_triton.html
+                                             traces/memory_3._coda_fused_triton.pickle (drag into pytorch.org/memory_viz)
+  4. Hybrid (cuBLAS + Triton epilogue)     → traces/memory_4._hybrid_cublas_+_triton_epilogue.html
+                                             traces/memory_4._hybrid_cublas_+_triton_epilogue.pickle (drag into pytorch.org/memory_viz)
 /home/geeta/anaconda3/envs/vllm-env/lib/python3.11/site-packages/torch/profiler/profiler.py:224: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
   _warn_once(
 

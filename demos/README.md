@@ -80,3 +80,68 @@ path runs in 1.37 ms vs 1.95 ms for the 12-kernel unfused path (1.42x from profi
 typically 1K-4K and batch sizes are small — the regime where CODA fusion helps most.
 The paper's H100 benchmarks show the same diminishing-returns pattern: GEMM-Res-RMS-GEMM
 forward speedup goes from ~1.15x at d=2048 to ~1.05x at d=8192.
+
+## Demo 4: Fused GEMM + Cross-Entropy (Online Softmax)
+
+```bash
+cd demos
+python demo4_gemm_cross_entropy.py
+```
+
+Demonstrates fusing the LM head GEMM with cross-entropy loss using online softmax
+(Section 3.2.2). The standard path writes the full logits tensor (batch × vocab) to
+HBM, then reads it back for softmax + NLL. The fused path computes softmax statistics
+directly on the GEMM's FP32 accumulator, so the logits tensor never exists in memory.
+
+**Before (GEMM + cross-entropy as separate ops):**
+```
+logits = x @ W.T       # GEMM — writes M×V tensor to HBM
+loss = F.cross_entropy(logits, targets)  # reads it back
+```
+
+**After (fused GEMM + online softmax epilogue + tiny reduce):**
+```
+# GEMM + epilogue: online softmax on FP32 accumulator
+partial_lse, target_logit = fused_gemm_softmax(x, W, targets)
+# Tiny reduce: combine partial LSE → final cross-entropy loss
+loss = reduce_lse_cross_entropy(partial_lse, target_logit)
+```
+
+### What the demo measures
+
+1. **Part A: Correctness** — fused vs F.cross_entropy across vocab sizes
+2. **Part B: Vocab scaling** — speedup as vocab grows (8K → 65K)
+3. **Part C: Numerical accuracy** — BF16 error vs FP32 reference
+4. **Part D: Memory footprint** — peak GPU memory for intermediates
+5. **Part E: Memory traffic** — HBM analysis (why logits elimination matters)
+6. **Part F: Kernel profiling** — actual CUDA kernel launches and GPU time
+
+### Key findings (RTX 3060, BF16)
+
+**The primary benefit is memory, not speed.** The fused path eliminates the full
+logits tensor, which dominates intermediate memory in LLM inference:
+
+| Vocab | Separate ops | torch.compile | CODA fused | Fused reduction |
+|-------|-------------|---------------|------------|-----------------|
+| 8192  | 168 MB      | 34 MB         | 0.5 MB     | 310x            |
+| 32000 | 655 MB      | 131 MB        | 2.1 MB     | 317x            |
+| 65536 | 1342 MB     | 268 MB        | 4.2 MB     | 319x            |
+
+**Speed gains are modest (~1.12-1.22x).** The GEMM is >95% of runtime at all
+vocab sizes, so fusing the cross-entropy epilogue saves only the remaining ~5%.
+torch.compile achieves similar speedup by fusing the softmax+NLL into one kernel.
+
+| Vocab  | Separate | torch.compile   | CODA fused     |
+|--------|----------|-----------------|----------------|
+| 8192   | 6.3 ms   | 5.7 ms (1.10x)  | 5.6 ms (1.12x) |
+| 32000  | 25.3 ms  | 20.4 ms (1.24x) | 20.7 ms (1.22x) |
+| 65536  | 49.5 ms  | 40.8 ms (1.22x) | 42.7 ms (1.16x) |
+
+**Dramatically better numerical accuracy.** The fused path computes softmax on the
+FP32 accumulator, avoiding the BF16 logit round trip. Result: 300x lower error vs
+FP32 reference (0.0005% vs 0.16% relative error).
+
+**Implications for real models.** At V=32000 (Llama-2) with batch=2048, the unfused
+path needs 655 MB just for logits. At V=128K (Llama-3), that would be ~2.6 GB. Fusing
+cross-entropy into the GEMM epilogue reduces this to a few MB regardless of vocab size,
+directly enabling larger batch sizes or longer sequences within the same GPU memory.

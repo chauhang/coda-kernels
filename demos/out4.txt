@@ -1,0 +1,218 @@
+
+======================================================================
+  Demo 4: Fused GEMM + Cross-Entropy (Online Softmax)
+======================================================================
+  Device: NVIDIA GeForce RTX 3060
+  Dtype:  torch.bfloat16
+
+  CODA's insight: the LM head GEMM produces logits (batch x vocab),
+  which the unfused path writes to HBM, then cross-entropy reads back.
+  By computing online softmax statistics in the GEMM epilogue,
+  the full logits tensor never needs to exist in memory.
+
+======================================================================
+  Part A: Correctness (fused vs F.cross_entropy)
+======================================================================
+
+  Both paths compute cross-entropy from the same GEMM output.
+  The fused path operates on FP32 accumulator values directly;
+  the unfused path casts BF16 logits to FP32 for the softmax.
+
+--- M=2048, K=4096, V=8192 ---
+  per-sample loss               : abs_err=1.31e+00, rel_err=5.39e-03 [PASS]
+  Mean loss: unfused=242.4958, fused=242.4992
+
+--- M=2048, K=4096, V=32000 ---
+  per-sample loss               : abs_err=1.45e+00, rel_err=5.50e-03 [PASS]
+  Mean loss: unfused=263.9483, fused=263.9309
+
+--- M=2048, K=4096, V=65536 ---
+  per-sample loss               : abs_err=1.33e+00, rel_err=4.85e-03 [PASS]
+  Mean loss: unfused=274.3110, fused=274.3049
+
+======================================================================
+  Part B: Vocab Size Scaling
+======================================================================
+
+  As vocab grows, the logits tensor (M x V) grows linearly.
+  The unfused path pays for writing and reading it from HBM.
+  The fused path stores only partial LSE (M x num_tiles), which is tiny.
+
+--- V=8192 (logits: 34 MB BF16) ---
+  Timing:
+  1. Separate PyTorch ops                 :    6.277 ms
+  2. torch.compile                        :    5.633 ms  (1.11x)
+  3. CODA (fused Triton)                  :    5.651 ms  (1.11x)
+
+--- V=16384 (logits: 67 MB BF16) ---
+  Timing:
+  1. Separate PyTorch ops                 :   12.437 ms
+  2. torch.compile                        :   10.539 ms  (1.18x)
+  3. CODA (fused Triton)                  :   10.632 ms  (1.17x)
+
+--- V=32000 (logits: 131 MB BF16) ---
+  Timing:
+  1. Separate PyTorch ops                 :   24.549 ms
+  2. torch.compile                        :   20.030 ms  (1.23x)
+  3. CODA (fused Triton)                  :   20.764 ms  (1.18x)
+
+--- V=65536 (logits: 268 MB BF16) ---
+  Timing:
+  1. Separate PyTorch ops                 :   49.034 ms
+  2. torch.compile                        :   40.351 ms  (1.22x)
+  3. CODA (fused Triton)                  :   42.489 ms  (1.15x)
+
+======================================================================
+  Summary: Speedup over Separate PyTorch Ops
+======================================================================
+     Vocab      Logits    Separate    Compiled       Fused    Compiled       Fused
+                  (MB)        (ms)        (ms)        (ms)     speedup     speedup
+  --------  ----------  ----------  ----------  ----------  ----------  ----------
+      8192          34       6.277       5.633       5.651       1.11x       1.11x
+     16384          67      12.437      10.539      10.632       1.18x       1.17x
+     32000         131      24.549      20.030      20.764       1.23x       1.18x
+     65536         268      49.034      40.351      42.489       1.22x       1.15x
+
+  Note: torch.compile may outperform the fused Triton kernel at larger vocab
+  sizes because cuBLAS's hand-tuned GEMM is faster than Triton's. The GEMM
+  dominates runtime (>95%), so a small GEMM throughput gap outweighs the
+  savings from fusing cross-entropy into the epilogue. The primary benefit
+  of fusion here is MEMORY, not speed — see Part C.
+
+======================================================================
+  Part C: Numerical Accuracy (BF16 error vs FP32 reference)
+======================================================================
+
+  The fused path computes softmax directly on the FP32 GEMM accumulator.
+  The unfused path writes BF16 logits, then casts back to FP32 for softmax.
+  The extra BF16 round trip introduces rounding error.
+  Reference scale (mean |loss_fp32|): 263.9802
+  Mean absolute error vs FP32:
+    Unfused BF16 path:  0.410044  (relative: 0.1553%)
+    Fused BF16 path:    0.001354  (relative: 0.0005%)
+    Error ratio (fused / unfused): 0.003
+    -> Fused has 100% LOWER error (avoids BF16 logit round trip)
+
+======================================================================
+  Part D: Memory Footprint (peak GPU memory for intermediate tensors)
+======================================================================
+
+  The unfused path allocates the full logits tensor (M x V).
+  torch.compile still materializes logits (can't fuse across cuBLAS boundary).
+  The CODA fused path only allocates partial LSE (M x num_tiles) + target logits (M).
+
+  V=8192:
+    Separate ops:        167.8 MB
+    torch.compile:        33.6 MB
+    CODA fused:            0.5 MB
+    Fused reduction:     310x vs separate ops
+
+  V=32000:
+    Separate ops:        655.4 MB
+    torch.compile:       131.1 MB
+    CODA fused:            2.1 MB
+    Fused reduction:     317x vs separate ops
+
+  V=65536:
+    Separate ops:       1342.2 MB
+    torch.compile:       268.4 MB
+    CODA fused:            4.2 MB
+    Fused reduction:     319x vs separate ops
+
+======================================================================
+  Part E: Why Fusion Helps — Memory Traffic Analysis
+======================================================================
+
+  UNFUSED (GEMM + cross-entropy):         FUSED (GEMM + online softmax epilogue):
+  ──────────────────────────────           ──────────────────────────────────────
+  GEMM:  read x,W → write logits           GEMM+epilogue:
+  CE:    read logits → compute loss           read x,W,targets
+         (max, sum_exp, target gather)        epilogue: online softmax + target
+         write loss                           extract on FP32 accumulator
+                                              write partial_lse, target_logit
+  logits read/written: 2x full tensor       Tiny reduce:
+  Kernel launches: 3-4                        read partial_lse, target_logit
+  Peak memory: M x V x 4 (FP32)              write loss
+                                            logits tensor: NEVER MATERIALIZED
+                                            Kernel launches: 2
+                                            Peak memory: M x num_tiles x 4 (tiny)
+
+  V=8192: logits tensor 67 MB vs partial stats 0.53 MB (126x smaller)
+  V=32000: logits tensor 262 MB vs partial stats 2.06 MB (127x smaller)
+  V=65536: logits tensor 537 MB vs partial stats 4.20 MB (128x smaller)
+
+======================================================================
+  Part F: CUDA Kernel Profiling (actual kernel launches & GPU time)
+======================================================================
+  GPU: NVIDIA GeForce RTX 3060
+  SMs: 28
+  VRAM: 12.5 GB
+  Peak memory bandwidth: 360 GB/s
+  Compute capability: 8.6
+
+  Shape: M=2048, K=4096, V=32000
+  Logits tensor: 131 MB (BF16), 262 MB (FP32)
+  This profiles the FULL GEMM + cross-entropy pattern.
+  The fused path eliminates the logits tensor entirely.
+
+  [1. Separate PyTorch ops]
+  Total CUDA kernels launched: 5
+  Total GPU time: 24934 us (24.934 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_n        1    20553 us    82.4%
+  void at::native::(anonymous namespace)::cunn_SoftMaxForwar        1     3104 us    12.4%
+  void at::native::unrolled_elementwise_kernel<at::native::d        1     1273 us     5.1%
+  void at::native::(anonymous namespace)::nll_loss_forward_n        1        3 us     0.0%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1        1 us     0.0%
+
+  [2. torch.compile]
+  Total CUDA kernels launched: 2
+  Total GPU time: 20436 us (20.436 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_n        1    19961 us    97.7%
+  triton_red_fused__log_softmax__to_copy_nll_loss_forward_pr        1      475 us     2.3%
+
+  [3. CODA (fused Triton)]
+  Total CUDA kernels launched: 4
+  Total GPU time: 20791 us (20.791 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  fused_gemm_online_softmax_kernel                                  1    20775 us    99.9%
+  reduce_lse_cross_entropy_kernel                                   1       11 us     0.1%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        2        5 us     0.0%
+
+  ======================================================================
+  COMPARISON SUMMARY
+  ======================================================================
+  Method                                    Kernels   GPU time  Speedup
+  ---------------------------------------- -------- ---------- --------
+  1. Separate PyTorch ops                         5    24934 us    1.00x
+  2. torch.compile                                2    20436 us    1.22x
+  3. CODA (fused Triton)                          4    20791 us    1.20x
+
+======================================================================
+  Chrome Traces (open in chrome://tracing or ui.perfetto.dev)
+======================================================================
+  1. Separate PyTorch ops                  → traces_demo4/1._separate_pytorch_ops.json
+  2. torch.compile                         → traces_demo4/2._torch.compile.json
+  3. CODA (fused Triton)                   → traces_demo4/3._coda_fused_triton.json
+
+  Open in browser: chrome://tracing  or  https://ui.perfetto.dev
+
+======================================================================
+  Memory Timelines (interactive GPU memory-over-time charts)
+======================================================================
+  Shows per-tensor allocations over time. The unfused path shows a
+  large logits tensor spike; the fused path stays nearly flat.
+  1. Separate PyTorch ops                  → traces_demo4/memory_1._separate_pytorch_ops.html
+                                             traces_demo4/memory_1._separate_pytorch_ops.pickle (drag into pytorch.org/memory_viz)
+  2. torch.compile                         → traces_demo4/memory_2._torch.compile.html
+                                             traces_demo4/memory_2._torch.compile.pickle (drag into pytorch.org/memory_viz)
+  3. CODA (fused Triton)                   → traces_demo4/memory_3._coda_fused_triton.html
+                                             traces_demo4/memory_3._coda_fused_triton.pickle (drag into pytorch.org/memory_viz)
+/home/geeta/anaconda3/envs/vllm-env/lib/python3.11/site-packages/torch/profiler/profiler.py:224: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
+  _warn_once(
+
+

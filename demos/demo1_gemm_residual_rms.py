@@ -36,7 +36,7 @@ from reference import (
     compiled_gemm_residual_rmsnorm_gemm,
     unfused_gemm_residual_partial_rmsnorm,
 )
-from profiling import compare_profiles, get_gpu_info, export_chrome_traces
+from profiling import compare_profiles, get_gpu_info, export_chrome_traces, export_memory_timelines
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +571,7 @@ def run_demo():
         print_benchmark_row("Fused Triton epilogue", ms_fused, ms_unfused)
 
         # Memory analysis
-        unfused_bytes, fused_bytes = compute_memory_bytes(M, N, K)
+        unfused_bytes, _, fused_bytes = compute_memory_bytes(M, N, K)
         reduction_pct = (1 - fused_bytes / unfused_bytes) * 100
         print(f"  Memory traffic: {unfused_bytes/1e6:.0f} MB → {fused_bytes/1e6:.0f} MB ({reduction_pct:.0f}% saved)")
 
@@ -703,27 +703,25 @@ def run_demo():
     # ==================================================================
     print_header("Part D: Why Fusion Helps — Memory Traffic Analysis")
     print()
-    print("  The standard path materializes intermediate tensors to HBM between ops.")
-    print("  Each arrow (→) is a full read or write of the (M, N) activation tensor.")
+    print("  Theoretical HBM bytes for the GEMM1 epilogue ops (GEMM2 is the same")
+    print("  in all paths, so it is excluded). Validate with: ncu --metrics")
+    print("  dram__bytes_read.sum,dram__bytes_write.sum python demo1_gemm_residual_rms.py")
     print()
-    print("  UNFUSED (10+ kernels):                 CODA (2 fused GEMMs + 1 tiny reduce):")
-    print("  ──────────────────────                  ────────────────────────────────────")
-    print("  GEMM:  read A,B → write h               GEMM1+epilogue:")
-    print("  Add:   read h,C → write h                 read A,B,C,W → write D,S,O")
-    print("  RMS:   read h   → write rstd              (epilogue ops run on the GEMM's")
-    print("  Scale: read h,W → write h_norm             FP32 accumulator in registers —")
-    print("  GEMM:  read h_norm,B1 → write y            h is never re-read from HBM)")
-    print("  + type casts, copies                     Tiny reduce: read S → write R")
-    print("                                           GEMM2+epilogue:")
-    print("  h read/written: ~4×                        read O,B1,R → write Y")
-    print("  Total kernel launches: 10+                 (R applied in registers)")
-    print("  (profiler shows extra dtype-cast          Total kernel launches: 3")
-    print("   and copy kernels from PyTorch)")
+    print("  UNFUSED (10+ kernels):          COMPILED (4 kernels):           CODA (3 kernels):")
+    print("  ──────────────────────          ─────────────────────           ──────────────────")
+    print("  GEMM:  read A,B → write h      GEMM: read A,B → write h       GEMM1+epilogue:")
+    print("  Add:   read h,C → write h      Fused: read h,C,W              read A,B,C,W")
+    print("  RMS:   read h   → write rstd          → write h_norm          → write D,S,O")
+    print("  Scale: read h,W → write h_norm (resid+RMS in one kernel,      (epilogue runs on FP32")
+    print("  + type casts, copies            but h still re-read from        accumulator in regs —")
+    print("                                  HBM after cuBLAS writes it)     h never hits HBM)")
+    print("  h read from HBM: 3×            h read from HBM: 1×            h read from HBM: 0×")
     print()
     for M, N, K in [(2048, 2048, 2048), (4096, 4096, 4096)]:
-        unfused_bytes, fused_bytes = compute_memory_bytes(M, N, K)
-        print(f"  M=N=K={M}: unfused {unfused_bytes/1e6:.0f} MB vs fused {fused_bytes/1e6:.0f} MB "
-              f"({(1-fused_bytes/unfused_bytes)*100:.0f}% less traffic)")
+        unfused_bytes, compiled_bytes, fused_bytes = compute_memory_bytes(M, N, K)
+        print(f"  M=N=K={M}: unfused {unfused_bytes/1e6:.0f} MB, "
+              f"compiled {compiled_bytes/1e6:.0f} MB ({(1-compiled_bytes/unfused_bytes)*100:.0f}% less), "
+              f"CODA {fused_bytes/1e6:.0f} MB ({(1-fused_bytes/unfused_bytes)*100:.0f}% less)")
 
 
 def run_profiling():
@@ -766,6 +764,11 @@ def run_profiling():
     # Export Chrome traces
     print_header("Chrome Traces (open in chrome://tracing or ui.perfetto.dev)")
     export_chrome_traces(fns_and_labels, trace_dir="traces")
+
+    # Memory timelines
+    print_header("Memory Timelines (interactive GPU memory-over-time charts)")
+    print("  Shows per-tensor allocations over time for each approach.")
+    export_memory_timelines(fns_and_labels, trace_dir="traces")
 
 
 if __name__ == "__main__":
