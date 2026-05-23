@@ -100,24 +100,22 @@ def unfused_gemm_residual_partial_rmsnorm(
     """Unfused baseline matching CODA's K0 pattern (GEMM1 epilogue only).
 
     1. GEMM + residual: D = A @ B + C
-    2. Partial RMS: S = mean(D^2, blocks)
+    2. Partial sum-of-squares: S[b] = sum(D[:, b*BS:(b+1)*BS]^2)
     3. Weight scale: O = D * W
 
     Returns (D, S, O).
     """
     D = torch.addmm(C.float(), A.float(), B.float()).to(A.dtype)
     D_fp32 = D.float()
-    N = D.shape[1]
+    M, N = D.shape
     num_blocks = triton.cdiv(N, block_size)
-    S = torch.zeros(D.shape[0], num_blocks, dtype=torch.float32, device=D.device)
-    for i in range(num_blocks):
-        start = i * block_size
-        end = min(start + block_size, N)
-        S[:, i] = D_fp32[:, start:end].pow(2).mean(dim=-1)
+    padded_N = num_blocks * block_size
+    D_padded = torch.nn.functional.pad(D_fp32, (0, padded_N - N))
+    S = D_padded.pow(2).view(M, num_blocks, block_size).sum(dim=-1)
     O = (D_fp32 * W.float().unsqueeze(0)).to(A.dtype)
     return D, S, O
 
 
-def compute_rstd_from_partials(S: torch.Tensor, eps: float = 1e-6):
-    """Auxiliary kernel: reduce partial mean-of-squares → rstd."""
-    return torch.rsqrt(S.mean(dim=-1) + eps)
+def compute_rstd_from_partials(S: torch.Tensor, N: int, eps: float = 1e-6):
+    """Auxiliary: reduce partial sums-of-squares → rstd."""
+    return torch.rsqrt(S.sum(dim=-1) / N + eps)

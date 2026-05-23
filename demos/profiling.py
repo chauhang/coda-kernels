@@ -10,16 +10,16 @@ from torch.profiler import profile, ProfilerActivity
 from contextlib import contextmanager
 
 
-def profile_kernels(fn, *args, label="", **kwargs):
+def profile_kernels(fn, *args, label="", n_iter=10, **kwargs):
     """Profile a function and print CUDA kernel execution details.
 
     Shows:
-      - Number of CUDA kernel launches
+      - Number of CUDA kernel launches (per iteration, averaged over n_iter)
       - Each kernel's name, GPU time, and call count
       - Total GPU time
     """
     # Warmup
-    for _ in range(3):
+    for _ in range(5):
         fn(*args, **kwargs)
     torch.cuda.synchronize()
 
@@ -27,7 +27,8 @@ def profile_kernels(fn, *args, label="", **kwargs):
         activities=[ProfilerActivity.CUDA],
         record_shapes=True,
     ) as prof:
-        fn(*args, **kwargs)
+        for _ in range(n_iter):
+            fn(*args, **kwargs)
         torch.cuda.synchronize()
 
     events = prof.key_averages()
@@ -36,8 +37,8 @@ def profile_kernels(fn, *args, label="", **kwargs):
     cuda_events = [e for e in events if e.device_time_total > 0]
     cuda_events.sort(key=lambda e: -e.device_time_total)
 
-    total_gpu_us = sum(e.device_time_total for e in cuda_events)
-    total_launches = sum(e.count for e in cuda_events)
+    total_gpu_us = sum(e.device_time_total for e in cuda_events) / n_iter
+    total_launches = sum(e.count for e in cuda_events) // n_iter
 
     print(f"\n  [{label}]")
     print(f"  Total CUDA kernels launched: {total_launches}")
@@ -46,9 +47,11 @@ def profile_kernels(fn, *args, label="", **kwargs):
     print(f"  {'-'*60} {'-'*6} {'-'*10} {'-'*8}")
 
     for e in cuda_events[:15]:  # top 15
-        pct = e.device_time_total / total_gpu_us * 100 if total_gpu_us > 0 else 0
+        avg_time = e.device_time_total / n_iter
+        avg_count = e.count // n_iter
+        pct = avg_time / total_gpu_us * 100 if total_gpu_us > 0 else 0
         name = e.key[:58]
-        print(f"  {name:60s} {e.count:6d} {e.device_time_total:8.0f} us {pct:7.1f}%")
+        print(f"  {name:60s} {avg_count:6d} {avg_time:8.0f} us {pct:7.1f}%")
 
     return total_launches, total_gpu_us
 
@@ -62,6 +65,7 @@ def compare_profiles(fns_and_labels, *shared_args, **shared_kwargs):
     """
     results = []
     for fn, label in fns_and_labels:
+        torch.cuda.empty_cache()
         launches, gpu_us = profile_kernels(fn, *shared_args, label=label, **shared_kwargs)
         results.append((label, launches, gpu_us))
 
@@ -146,7 +150,7 @@ def export_chrome_traces(fns_and_labels, *shared_args, trace_dir="traces", **sha
 
     paths = []
     for fn, label in fns_and_labels:
-        for _ in range(3):
+        for _ in range(10):
             fn(*shared_args, **shared_kwargs)
         torch.cuda.synchronize()
 

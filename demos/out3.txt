@@ -1,0 +1,211 @@
+
+======================================================================
+  Demo 1: Fused GEMM + Residual + RMSNorm (CODA Reparameterization)
+======================================================================
+  Device: NVIDIA GeForce RTX 3060
+  Dtype:  torch.bfloat16
+
+  CODA's key insight: in GEMM → Residual → RMSNorm → GEMM,
+  the RMSNorm scale r commutes through the 2nd GEMM.
+  This lets us fuse residual + norm into GEMM epilogues,
+  eliminating standalone memory-bound kernels.
+
+======================================================================
+  Part A: GEMM1 Epilogue (fused kernel vs separate PyTorch ops)
+======================================================================
+
+--- M=1024, N=1024, K=1024 ---
+  Accuracy:
+  D (GEMM+residual)   : abs_err=5.00e-01, rel_err=3.23e-03 [PASS]
+  O (weight-scaled)   : abs_err=1.00e+00, rel_err=5.43e-03 [PASS]
+  Timing:
+  Separate ops (PyTorch)                  :    0.551 ms
+  Fused Triton epilogue                   :    0.107 ms  (5.17x)
+  Memory traffic: 17 MB → 10 MB (37% saved)
+
+--- M=2048, N=2048, K=2048 ---
+  Accuracy:
+  D (GEMM+residual)   : abs_err=1.00e+00, rel_err=3.95e-03 [PASS]
+  O (weight-scaled)   : abs_err=2.00e+00, rel_err=7.35e-03 [PASS]
+  Timing:
+  Separate ops (PyTorch)                  :    2.933 ms
+  Fused Triton epilogue                   :    0.704 ms  (4.17x)
+  Memory traffic: 67 MB → 42 MB (37% saved)
+
+--- M=4096, N=4096, K=4096 ---
+  Accuracy:
+  D (GEMM+residual)   : abs_err=1.00e+00, rel_err=2.82e-03 [PASS]
+  O (weight-scaled)   : abs_err=2.00e+00, rel_err=5.24e-03 [PASS]
+  Timing:
+  Separate ops (PyTorch)                  :   19.728 ms
+  Fused Triton epilogue                   :    5.368 ms  (3.68x)
+  Memory traffic: 268 MB → 168 MB (37% saved)
+
+======================================================================
+  Part B: Full GEMM-Residual-RMSNorm-GEMM (4-way comparison)
+======================================================================
+
+  Note: CODA reorders BF16 operations (applying RMSNorm scale after GEMM2
+  instead of before), so small numerical differences vs the unfused path are
+  expected. Part C quantifies this — CODA typically has LOWER error vs FP32.
+
+--- M=1024, N=1024, K=1024 ---
+  Accuracy (CODA vs separate ops):
+  h (residual stream) : abs_err=1.00e+00, rel_err=6.06e-03 [PASS]
+  y (final output)    : abs_err=1.00e+00, rel_err=6.29e-03 [PASS]
+  Timing:
+  1. Separate PyTorch ops                 :    0.393 ms
+  2. torch.compile                        :    0.248 ms  (1.58x)
+  3. CODA (fused Triton)                  :    0.195 ms  (2.01x)
+  4. Hybrid (cuBLAS + Triton epilogue)    :    0.253 ms  (1.55x)
+
+--- M=2048, N=2048, K=2048 ---
+  Accuracy (CODA vs separate ops):
+  h (residual stream) : abs_err=1.00e+00, rel_err=4.41e-03 [PASS]
+  y (final output)    : abs_err=1.00e+00, rel_err=4.27e-03 [PASS]
+  Timing:
+  1. Separate PyTorch ops                 :    1.996 ms
+  2. torch.compile                        :    1.449 ms  (1.38x)
+  3. CODA (fused Triton)                  :    1.373 ms  (1.45x)
+  4. Hybrid (cuBLAS + Triton epilogue)    :    1.501 ms  (1.33x)
+
+--- M=4096, N=4096, K=4096 ---
+  Accuracy (CODA vs separate ops):
+  h (residual stream) : abs_err=2.00e+00, rel_err=5.92e-03 [PASS]
+  y (final output)    : abs_err=2.00e+00, rel_err=5.78e-03 [PASS]
+  Timing:
+  1. Separate PyTorch ops                 :   12.766 ms
+  2. torch.compile                        :   10.666 ms  (1.20x)
+  3. CODA (fused Triton)                  :   10.798 ms  (1.18x)
+  4. Hybrid (cuBLAS + Triton epilogue)    :   10.853 ms  (1.18x)
+
+======================================================================
+  Summary: Speedup over Separate PyTorch Ops
+======================================================================
+                 Shape    Separate    Compiled        CODA      Hybrid    Compiled        CODA      Hybrid
+                              (ms)        (ms)        (ms)        (ms)     speedup     speedup     speedup
+  --------------------  ----------  ----------  ----------  ----------  ----------  ----------  ----------
+        1024x1024x1024       0.393       0.248       0.195       0.253       1.58x       2.01x       1.55x
+        2048x2048x2048       1.996       1.449       1.373       1.501       1.38x       1.45x       1.33x
+        4096x4096x4096      12.766      10.666      10.798      10.853       1.20x       1.18x       1.18x
+
+  Note on Hybrid (option 4): it is typically slower than torch.compile because
+  the epilogue kernels must re-read the GEMM output from HBM. They cannot access
+  cuBLAS's register-resident accumulator. This validates CODA's core argument:
+  the win comes from operating on data in registers, not just reducing kernel count.
+
+======================================================================
+  Part C: Numerical Accuracy (BF16 error vs FP32 reference)
+======================================================================
+  Reference scale (mean |y_fp32|): 36.1916
+  Mean absolute error vs FP32:
+    Separate BF16 ops:   0.119145  (relative: 0.3292%)
+    CODA fused BF16:     0.082374  (relative: 0.2276%)
+    Error ratio (CODA / separate): 0.691
+    → CODA has 31% LOWER error (fewer BF16 round trips)
+
+======================================================================
+  Part D: Why Fusion Helps — Memory Traffic Analysis
+======================================================================
+
+  The standard path materializes intermediate tensors to HBM between ops.
+  Each arrow (→) is a full read or write of the (M, N) activation tensor.
+
+  UNFUSED (10+ kernels):                 CODA (2 fused GEMMs + 1 tiny reduce):
+  ──────────────────────                  ────────────────────────────────────
+  GEMM:  read A,B → write h               GEMM1+epilogue:
+  Add:   read h,C → write h                 read A,B,C,W → write D,S,O
+  RMS:   read h   → write rstd              (epilogue ops run on the GEMM's
+  Scale: read h,W → write h_norm             FP32 accumulator in registers —
+  GEMM:  read h_norm,B1 → write y            h is never re-read from HBM)
+  + type casts, copies                     Tiny reduce: read S → write R
+                                           GEMM2+epilogue:
+  h read/written: ~4×                        read O,B1,R → write Y
+  Total kernel launches: 10+                 (R applied in registers)
+  (profiler shows extra dtype-cast          Total kernel launches: 3
+   and copy kernels from PyTorch)
+
+  M=N=K=2048: unfused 67 MB vs fused 42 MB (37% less traffic)
+  M=N=K=4096: unfused 268 MB vs fused 168 MB (37% less traffic)
+
+======================================================================
+  Part E: CUDA Kernel Profiling (actual kernel launches & GPU time)
+======================================================================
+  GPU: NVIDIA GeForce RTX 3060
+  SMs: 28
+  VRAM: 12.5 GB
+  Peak memory bandwidth: 360 GB/s
+  Compute capability: 8.6
+
+  Shape: M=2048, N=2048, K=2048
+  This profiles the FULL GEMM-Residual-RMSNorm-GEMM pattern.
+  Watch the kernel count: unfused launches 10+ kernels,
+  CODA launches only 3 (2 fused GEMMs + 1 tiny reduce).
+  Hybrid uses cuBLAS GEMMs + Triton epilogue-only kernels.
+
+  [1. Separate PyTorch ops]
+  Total CUDA kernels launched: 12
+  Total GPU time: 1946 us (1.946 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1343 us    69.0%
+  void at::native::elementwise_kernel<128, 2, at::native::gp        2      204 us    10.5%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1      102 us     5.3%
+  void at::native::unrolled_elementwise_kernel<at::native::d        2       86 us     4.4%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1       77 us     3.9%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1       74 us     3.8%
+  void at::native::reduce_kernel<512, 1, at::native::ReduceO        1       56 us     2.9%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1        2 us     0.1%
+  void at::native::vectorized_elementwise_kernel<4, at::nati        1        1 us     0.1%
+
+  [2. torch.compile]
+  Total CUDA kernels launched: 4
+  Total GPU time: 1444 us (1.444 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1344 us    93.1%
+  triton_red_fused__to_copy_add_mean_mul_pow_rsqrt_unsqueeze        1       50 us     3.5%
+  Memcpy DtoD (Device -> Device)                                    1       49 us     3.4%
+
+  [3. CODA (fused Triton)]
+  Total CUDA kernels launched: 3
+  Total GPU time: 1372 us (1.372 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  fused_gemm_residual_partial_rms_kernel                            1      704 us    51.3%
+  fused_gemm_rms_scale_kernel                                       1      662 us    48.3%
+  reduce_partials_kernel                                            1        6 us     0.4%
+
+  [4. Hybrid (cuBLAS + Triton epilogue)]
+  Total CUDA kernels launched: 5
+  Total GPU time: 1498 us (1.498 ms)
+  Kernel                                                        Calls   GPU time  % total
+  ------------------------------------------------------------ ------ ---------- --------
+  ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn        2     1343 us    89.6%
+  epilogue_residual_partial_rms_kernel                              1      101 us     6.7%
+  epilogue_rms_scale_kernel                                         1       49 us     3.3%
+  reduce_partials_kernel                                            1        6 us     0.4%
+
+  ======================================================================
+  COMPARISON SUMMARY
+  ======================================================================
+  Method                                    Kernels   GPU time  Speedup
+  ---------------------------------------- -------- ---------- --------
+  1. Separate PyTorch ops                        12     1946 us    1.00x
+  2. torch.compile                                4     1444 us    1.35x
+  3. CODA (fused Triton)                          3     1372 us    1.42x
+  4. Hybrid (cuBLAS + Triton epilogue)            5     1498 us    1.30x
+
+======================================================================
+  Chrome Traces (open in chrome://tracing or ui.perfetto.dev)
+======================================================================
+  1. Separate PyTorch ops                  → traces/1._separate_pytorch_ops.json
+  2. torch.compile                         → traces/2._torch.compile.json
+  3. CODA (fused Triton)                   → traces/3._coda_fused_triton.json
+  4. Hybrid (cuBLAS + Triton epilogue)     → traces/4._hybrid_cublas_+_triton_epilogue.json
+
+  Open in browser: chrome://tracing  or  https://ui.perfetto.dev
+/home/geeta/anaconda3/envs/vllm-env/lib/python3.11/site-packages/torch/profiler/profiler.py:224: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
+  _warn_once(
+
+
